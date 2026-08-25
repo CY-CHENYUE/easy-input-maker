@@ -56,9 +56,45 @@
 #if defined(EASY_INPUT_SPEAKER_ASSETS_DIAGNOSTIC)
 #include "speaker_assets/diagnostic_link_anchor.h"
 #endif
+#if defined(EASY_INPUT_MUSIC_PLAYER)
+#include "music_player/music_player.h"
+#include "music_player/music_mode_controller.h"
+#include "music_player/audio_reactive_led.h"
+#endif
 #include "sdkconfig.h"
 
 namespace {
+
+#if defined(EASY_INPUT_MUSIC_PLAYER)
+// EMBED_FILES symbols for the three embedded Ogg Opus songs.
+// The file names in CMakeLists.txt are song1.ogg, song2.ogg, song3.ogg,
+// so the generated symbols are _binary_song1_ogg_start/end etc.
+extern const std::uint8_t _binary_song1_ogg_start[]
+    asm("_binary_song1_ogg_start");
+extern const std::uint8_t _binary_song1_ogg_end[]
+    asm("_binary_song1_ogg_end");
+extern const std::uint8_t _binary_song2_ogg_start[]
+    asm("_binary_song2_ogg_start");
+extern const std::uint8_t _binary_song2_ogg_end[]
+    asm("_binary_song2_ogg_end");
+extern const std::uint8_t _binary_song3_ogg_start[]
+    asm("_binary_song3_ogg_start");
+extern const std::uint8_t _binary_song3_ogg_end[]
+    asm("_binary_song3_ogg_end");
+
+constexpr std::size_t kMusicSongCount = 3;
+easy_input::MusicSongEntry g_music_songs[kMusicSongCount] = {
+    {_binary_song1_ogg_start,
+     static_cast<std::size_t>(_binary_song1_ogg_end - _binary_song1_ogg_start),
+     "Apip Proton Warrior"},
+    {_binary_song2_ogg_start,
+     static_cast<std::size_t>(_binary_song2_ogg_end - _binary_song2_ogg_start),
+     "Chengbei Kuaile Laodeng"},
+    {_binary_song3_ogg_start,
+     static_cast<std::size_t>(_binary_song3_ogg_end - _binary_song3_ogg_start),
+     "Water Curtain Ascension"},
+};
+#endif
 
 constexpr const char* kTag = "easy_input";
 constexpr const char* kFirmwareName = "EasyInput AI";
@@ -85,6 +121,10 @@ constexpr std::uint32_t kDeepSleepAfterMs =
 constexpr std::uint32_t kAwakePowerSampleIntervalMs = 300000;
 constexpr std::uint32_t kAwakeHeartbeatLogIntervalMs = 600000;
 constexpr std::uint32_t kEncoderConfigModeHoldMs = 3000;
+constexpr std::uint32_t kEncoderDoubleClickWindowMs = 500;
+// How long to hold the music-mode entry-failure diagnostic LED so the user
+// can observe and report the color (red=entry failed, orange=play failed).
+constexpr std::uint32_t kMusicEntryFailLedMs = 3000;
 constexpr std::uint32_t kPlatformSelectionModeTimeoutMs = 10000;
 constexpr int kEncoderScrollMaxReportMagnitude = 96;
 constexpr int kEncoderWheelMaxChunkMagnitude = 24;
@@ -218,6 +258,20 @@ struct AppContext {
   bool deep_sleep_wakeup_configured = false;
   bool audio_power_hold_active = false;
   ai_keyboard::EncoderPressGesture encoder_press_gesture;
+#if defined(EASY_INPUT_MUSIC_PLAYER)
+  easy_input::MusicModeController music_mode;
+  easy_input::MusicPlayer music_player;
+  easy_input::AudioReactiveLED audio_reactive_led;
+  bool music_start_pending = false;
+  bool music_power_hold_active = false;
+  std::uint32_t music_diag_last_ms = 0;
+  // When music mode entry fails, hold the diagnostic LED (red/orange) for this
+  // many milliseconds so the user can actually see and report the failure
+  // color, instead of a one-frame blink that the main loop instantly clears.
+  std::uint32_t music_entry_fail_until_ms = 0;
+  // Color of the persistent entry-failure diagnostic LED.
+  easy_input::Rgb music_entry_fail_color{};
+#endif
   ai_keyboard::MouseWheelQueue pending_encoder_text_selection_steps;
   bool encoder_text_selection_active = false;
   bool encoder_text_selection_exit_pending = false;
@@ -1480,6 +1534,80 @@ void dispatch_encoder_press_click(AppContext* app) {
   }
 }
 
+// Double-click dispatch: toggles music mode on/off.
+void dispatch_encoder_press_double_click(AppContext* app) {
+#if defined(EASY_INPUT_MUSIC_PLAYER)
+  const auto now = millis();
+  const bool was_active = app->music_mode.active();
+  const bool transitioned = app->music_mode.handle_encoder_double_click(now);
+  if (!transitioned) {
+    return;
+  }
+
+  if (!was_active) {
+    // === Entering music mode ===
+    ESP_LOGI(kTag, "MUSIC MODE: entering (double-click)");
+
+    // Initialize song table
+    app->music_mode.set_song_count(kMusicSongCount);
+    app->music_player.set_songs(g_music_songs, kMusicSongCount);
+
+    // SpeakerOutput may still own both I2S1 and a sizeable worker allocation.
+    // The owner loop first cancels and fully retires that one-shot output;
+    // only then does it create the correctly sized music worker and play.
+    app->music_start_pending = true;
+
+    // Activate audio-reactive LED
+    app->audio_reactive_led.activate(now);
+
+    // Acquire GPIO8 power hold for the speaker/LED rail
+    if (!app->music_power_hold_active) {
+      const esp_err_t power_err =
+          app->peripheral_power.set_speaker_power_hold(true);
+      if (power_err != ESP_OK) {
+        ESP_LOGW(kTag, "music mode speaker power hold failed: %s",
+                 esp_err_to_name(power_err));
+      }
+      app->music_power_hold_active = true;
+    }
+
+    // Brief white acknowledgment while the owner retires SpeakerOutput.
+    app->leds.show_raw_color({70, 70, 70});
+
+    // Suppress LED feedback for key/encoder events while in music mode
+    app->input_led_feedback_pending = false;
+  } else {
+    // === Exiting music mode ===
+    ESP_LOGI(kTag, "MUSIC MODE: exiting (double-click)");
+
+    // Stop playback and release the I2S worker
+    app->music_start_pending = false;
+    app->music_player.stop();
+    app->music_player.shutdown();
+
+    // Deactivate audio-reactive LED
+    app->audio_reactive_led.deactivate();
+
+    // Release GPIO8 power hold (the normal speaker power path will
+    // re-acquire it if needed)
+    if (app->music_power_hold_active) {
+      const esp_err_t power_err =
+          app->peripheral_power.set_speaker_power_hold(false);
+      if (power_err != ESP_OK) {
+        ESP_LOGW(kTag, "music mode speaker power release failed: %s",
+                 esp_err_to_name(power_err));
+      }
+      app->music_power_hold_active = false;
+    }
+
+    // Clear LEDs so the normal status feedback can resume
+    app->leds.clear();
+  }
+#else
+  ESP_LOGI(kTag, "ENC_PRESS double-click (music player not built)");
+#endif
+}
+
 ai_keyboard::EncoderScrollAxis active_encoder_axis(AppContext* app,
                                                    const ai_keyboard::EncoderScrollConfig& config) {
   const auto& press_action =
@@ -1763,6 +1891,7 @@ ai_keyboard::PowerPolicyInputs power_policy_inputs(AppContext* app,
   auto inputs = base_power_policy_inputs(app, now_ms);
   inputs.config_window_active = app->ble.config_window_active();
   inputs.encoder_press_pending = app->encoder_press_gesture.pending() ||
+                                 app->encoder_press_gesture.double_click_window_active() ||
                                  app->encoder_text_selection_exit_pending ||
                                  app->encoder_text_selection_chord_pending ||
                                  !app->pending_encoder_text_selection_steps.empty();
@@ -1791,6 +1920,13 @@ ai_keyboard::PowerPolicyInputs power_policy_inputs(AppContext* app,
   inputs.wifi_active = app->audio.wifi_active_or_streaming();
   inputs.wake_source_configured = app->deep_sleep_wakeup_configured;
   inputs.key_wake_asserted = key_wake_line_asserted();
+#if defined(EASY_INPUT_MUSIC_PLAYER)
+  // Music mode blocks deep sleep: the I2S worker task and speaker must
+  // remain active during playback.
+  if (app->music_mode.active()) {
+    inputs.speaker_playback_active = true;
+  }
+#endif
   return inputs;
 }
 
@@ -2445,9 +2581,19 @@ void service_speaker(AppContext* app) {
   const bool cold_boot_audio_allowed =
       app->cold_boot_feedback.awaiting_audio_outcome() ||
       app->cold_boot_feedback.started_generation() != 0U;
+#if defined(EASY_INPUT_MUSIC_PLAYER)
+  // Continuous music owns the speaker route. If the user enters music mode
+  // while the one-shot Boot sound still has I2S1 reserved, deny that Boot
+  // generation so SpeakerOutput cancels it, drains the exact arbiter lease,
+  // and releases I2S1 for MusicPlayer's bounded retry.
+  const bool music_playback_inactive = !app->music_mode.active();
+#else
+  constexpr bool music_playback_inactive = true;
+#endif
   const bool playback_allowed =
       !app->audio.streaming() &&
       !app->audio_io_arbiter.microphone_requested() &&
+      music_playback_inactive &&
       cold_boot_audio_allowed;
   const auto speaker_events = app->speaker.poll(playback_allowed);
   if (speaker_events.first_pcm()) {
@@ -2462,6 +2608,64 @@ void service_speaker(AppContext* app) {
     settle_cold_boot_silent(
         app, "speaker_terminal_before_first_pcm");
   }
+
+#if defined(EASY_INPUT_MUSIC_PLAYER)
+  if (app->music_mode.active()) {
+    // Startup admission may return early while the local asset service is
+    // retrying. Music preemption is independent of that service: first honor
+    // a pending microphone power handoff, then retire SpeakerOutput's exact
+    // I2S1 reservation and worker before MusicPlayer retries the channel.
+    sync_audio_power_hold(app);
+    const bool music_handoff_complete =
+        app->speaker.complete_power_handoff();
+    if (!music_handoff_complete) {
+      ESP_LOGW(kTag, "music preemption audio ownership handoff deferred");
+    } else if (!app->speaker.busy() &&
+               !app->speaker.shutdown_complete() &&
+               !app->speaker.request_shutdown()) {
+      ESP_LOGW(kTag, "music preemption speaker shutdown deferred");
+    }
+
+    if (app->speaker.shutdown_complete() && app->music_start_pending) {
+      const auto music_now = millis();
+      const auto begin_result = app->music_player.begin();
+      bool play_started = false;
+      if (begin_result == ESP_OK) {
+        app->music_player.set_volume(app->music_mode.volume_percent());
+        play_started = app->music_player.play(0);
+      }
+      app->music_start_pending = false;
+      if (!play_started) {
+        if (begin_result != ESP_OK) {
+          ESP_LOGE(kTag,
+                   "deferred MusicPlayer begin failed: %s",
+                   esp_err_to_name(begin_result));
+        } else {
+          ESP_LOGE(kTag, "deferred MusicPlayer play(0) rejected");
+        }
+        app->music_player.shutdown();
+        app->music_mode.handle_encoder_double_click(music_now);
+        app->audio_reactive_led.deactivate();
+        if (app->music_power_hold_active) {
+          const auto power_err =
+              app->peripheral_power.set_speaker_power_hold(false);
+          if (power_err != ESP_OK) {
+            ESP_LOGW(kTag,
+                     "music start failure power release failed: %s",
+                     esp_err_to_name(power_err));
+          }
+          app->music_power_hold_active = false;
+        }
+        app->music_entry_fail_color =
+            begin_result == ESP_OK ? easy_input::Rgb{120, 60, 0}
+                                   : easy_input::Rgb{120, 0, 0};
+        app->music_entry_fail_until_ms =
+            music_now + kMusicEntryFailLedMs;
+        app->leds.show_raw_color(app->music_entry_fail_color);
+      }
+    }
+  }
+#endif
 
 #if defined(EASY_INPUT_SPEAKER_ASSETS_PRODUCT)
   if (app->speaker_startup_phase ==
@@ -2727,7 +2931,14 @@ void service_speaker(AppContext* app) {
   // audio worker also waits for this power-ready generation, so a concurrent
   // mic start can never overlap or race a GPIO8 rail handoff.
   sync_audio_power_hold(app);
-  const bool power_required = app->speaker.power_lease_required();
+  bool power_required = app->speaker.power_lease_required();
+#if defined(EASY_INPUT_MUSIC_PLAYER)
+  // Music mode holds its own speaker power lease; do not let the normal
+  // SpeakerOutput shutdown path release GPIO8 while music is playing.
+  if (app->music_mode.active()) {
+    power_required = true;
+  }
+#endif
   if (app->speaker_power_hold_active != power_required) {
     const esp_err_t power_err =
         app->peripheral_power.set_speaker_power_hold(power_required);
@@ -2739,7 +2950,8 @@ void service_speaker(AppContext* app) {
     }
     app->speaker_power_hold_active = power_required;
   }
-  if (power_required && app->peripheral_power.ready()) {
+  if (power_required && app->peripheral_power.ready() &&
+      music_playback_inactive) {
     app->speaker.notify_power_ready();
   }
   const bool handoff_complete =
@@ -2874,6 +3086,66 @@ bool handle_input_event(const easy_input::InputEvent& event, void* context) {
     ESP_LOGD(kTag, "%s %s", name, phase_name(event.phase));
   }
 
+#if defined(EASY_INPUT_MUSIC_PLAYER)
+  // === Music mode event interception ===
+  if (app->music_mode.active()) {
+    // The V2 knob's physical rotation labels are opposite to the shared
+    // EncoderLeft/EncoderRight events. Correct only music volume here so the
+    // existing scroll, cursor, and text-selection directions stay unchanged.
+    if (encoder_turn) {
+      const auto direction =
+          event.input == ai_keyboard::InputId::EncoderRight ? -1 : 1;
+      const auto new_vol = app->music_mode.handle_encoder_step(direction);
+      app->music_player.set_volume(new_vol);
+      ESP_LOGD(kTag, "MUSIC volume=%u%%", new_vol);
+      return true;
+    }
+    // Encoder press → single-click pause/resume, double-click exits
+    if (event.input == ai_keyboard::InputId::EncoderPress) {
+      if (event.phase == ai_keyboard::InputPhase::Pressed) {
+        app->encoder_press_gesture.press(event.timestamp_ms);
+        return true;
+      }
+      const auto release = app->encoder_press_gesture.release(now);
+      if (release.dispatch_double_click) {
+        dispatch_encoder_press_double_click(app);
+      } else if (release.dispatch_click) {
+        // Single click in music mode → toggle pause/resume
+        const auto old_state = app->music_mode.state();
+        app->music_mode.handle_encoder_click(now);
+        const auto new_state = app->music_mode.state();
+        if (old_state != new_state) {
+          if (new_state == easy_input::MusicModeState::Paused) {
+            app->music_player.pause();
+            ESP_LOGI(kTag, "MUSIC paused");
+          } else if (new_state == easy_input::MusicModeState::Playing) {
+            app->music_player.resume();
+            ESP_LOGI(kTag, "MUSIC resumed");
+          }
+        }
+      }
+      return true;  // Consume all encoder press events in music mode
+    }
+    // S1-S8 → switch song (only on press, consume release too)
+    if (event.input >= ai_keyboard::InputId::Key1 &&
+        event.input <= ai_keyboard::InputId::Key8) {
+      if (event.phase == ai_keyboard::InputPhase::Pressed) {
+        const auto new_idx = app->music_mode.handle_key_press(event.input);
+        if (new_idx != static_cast<std::size_t>(-1)) {
+          if (!app->music_player.play(new_idx)) {
+            ESP_LOGE(kTag, "MUSIC play(%u) failed",
+                     static_cast<unsigned>(new_idx));
+          }
+          ESP_LOGI(kTag, "MUSIC song %u", static_cast<unsigned>(new_idx));
+        }
+      }
+      return true;  // Consume all key events in music mode, no HID
+    }
+    // Any other input in music mode is consumed
+    return true;
+  }
+#endif
+
   if (encoder_turn) {
     // Resolve the 3-second boundary before interpreting this detent, but only
     // while the physical switch is still down. A release that is settling must
@@ -2898,9 +3170,11 @@ bool handle_input_event(const easy_input::InputEvent& event, void* context) {
       return true;
     }
 
-    const auto release = app->encoder_press_gesture.release();
+    const auto release = app->encoder_press_gesture.release(now);
     if (release.dispatch_click) {
       dispatch_encoder_press_click(app);
+    } else if (release.dispatch_double_click) {
+      dispatch_encoder_press_double_click(app);
     } else if (release.ignored_after_config) {
       ESP_LOGI(kTag, "ENC_PRESS release ignored after config mode long press");
     }
@@ -3411,6 +3685,14 @@ ai_keyboard::AwakeWaitDecision plan_next_awake_work(AppContext* app,
       deadline_ms,
       "encoder_hold");
   deadline_ms = 0;
+  const bool double_click_timeout_deadline_active =
+      app->encoder_press_gesture.double_click_timeout_deadline(
+          kEncoderDoubleClickWindowMs, &deadline_ms);
+  planner.add_deadline(
+      double_click_timeout_deadline_active,
+      deadline_ms,
+      "encoder_double_click");
+  deadline_ms = 0;
   const bool platform_deadline =
       app->platform_selection.next_deadline_ms(&deadline_ms);
   planner.add_deadline(platform_deadline,
@@ -3428,6 +3710,15 @@ ai_keyboard::AwakeWaitDecision plan_next_awake_work(AppContext* app,
   planner.add_deadline(led_deadline,
                        deadline_ms,
                        "status_led");
+#if defined(EASY_INPUT_MUSIC_PLAYER)
+  // Music LEDs and diagnostics bypass the normal status animation scheduler.
+  // Keep their owner-side state observable at the effect's native 20 fps;
+  // decoder and I2S work remain on the independent worker task.
+  planner.add_deadline(
+      app->music_mode.active(),
+      now_ms + easy_input::AudioReactiveLED::kFrameIntervalMs,
+      "music_led");
+#endif
   deadline_ms = 0;
   const bool cold_boot_feedback_deadline =
       app->cold_boot_feedback.next_deadline_ms(&deadline_ms);
@@ -3484,13 +3775,21 @@ ai_keyboard::AwakeWaitDecision plan_next_awake_work(AppContext* app,
   // notification may therefore wake the owner a few instructions too early;
   // I2S disable/delete can also report a transient failure. Revisit teardown
   // at a bounded cadence until the owner observes the exact suspended task and
-  // releases the channel. This is a short lifecycle deadline, not a periodic
-  // Awake poll and never an immediate busy loop.
+  // releases the channel. Music preemption can request this same shutdown
+  // outside the two Boot coordinator phases, so it must share the retry.
+  // This is a short lifecycle deadline, not a periodic Awake poll and never
+  // an immediate busy loop.
+#if defined(EASY_INPUT_MUSIC_PLAYER)
+  const bool music_preemption_settle = app->music_mode.active();
+#else
+  constexpr bool music_preemption_settle = false;
+#endif
   const bool speaker_shutdown_settle =
       (app->speaker_startup_phase ==
            SpeakerStartupPhase::ShutdownOutput ||
        app->speaker_startup_phase ==
-           SpeakerStartupPhase::ReleaseLease) &&
+           SpeakerStartupPhase::ReleaseLease ||
+       music_preemption_settle) &&
       !app->speaker.shutdown_complete();
   planner.add_deadline(
       speaker_shutdown_settle,
@@ -3741,6 +4040,113 @@ extern "C" void app_main(void) {
     flush_pending_keyboard_snapshot(&app);
     flush_pending_bridged_hotkey_events(&app);
     flush_input_led_feedback(&app);
+#if defined(EASY_INPUT_MUSIC_PLAYER)
+    // Music mode: poll the player and render audio-reactive LEDs
+    if (app.music_mode.active()) {
+      const auto music_now = millis();
+      app.music_player.poll(music_now);
+
+      // Diagnostic LED: if decode or I2S errors occurred *recently*, show a
+      // fixed color instead of the normal breathing effect. Uses consecutive
+      // fail counters (reset on success) so a single transient failure at song
+      // start doesn't lock the LED red forever.
+      //   Red    = decode failures (decoder can't produce PCM)
+      //   Blue   = I2S write failures (DAC not receiving data)
+      //   Purple/white blink = Boot playback is still draining
+      //   Yellow = Boot's audio-arbiter reservation is still draining
+      //   White  = Boot worker shutdown is still pending
+      //   Cyan   = I2S1 remains owned after Boot shutdown
+      //   Green  = I2S enabled but decoded PCM RMS is still 0
+      //   Normal = audio-reactive breathing (healthy playback)
+      const auto dec_fails = app.music_player.consecutive_decode_fails();
+      const auto i2s_fails = app.music_player.consecutive_i2s_fails();
+      const auto decode_error = app.music_player.last_decode_error();
+      const auto i2s_error = app.music_player.last_i2s_error();
+      const auto rms = app.music_player.last_rms();
+      const bool awaiting_first_pcm = !app.music_player.pcm_started();
+#if defined(EASY_INPUT_SPEAKER_DIAGNOSTIC) || \
+    defined(EASY_INPUT_SPEAKER_ASSETS_PRODUCT)
+      const bool boot_speaker_released = app.speaker.shutdown_complete();
+#else
+      constexpr bool boot_speaker_released = true;
+#endif
+
+      if (dec_fails > 0 || i2s_fails > 0 || awaiting_first_pcm) {
+        // Show diagnostic color at 20fps
+        if (music_now - app.music_diag_last_ms >= 50) {
+          app.music_diag_last_ms = music_now;
+          std::array<easy_input::Rgb, ai_keyboard::kWs2812Count> diag_colors;
+          easy_input::Rgb diag_color;
+          if (dec_fails > 0) {
+            if (decode_error == ESP_ERR_INVALID_SIZE || decode_error == -8) {
+              diag_color = {120, 100, 0};  // Yellow: output buffer size
+            } else if (decode_error == ESP_ERR_NO_MEM || decode_error == -2) {
+              diag_color = {120, 0, 0};    // Red: allocation failure
+            } else if (decode_error == -3) {
+              diag_color = {0, 120, 120};  // Cyan: decoder needs more data
+            } else if (decode_error == -4) {
+              diag_color = {120, 45, 0};   // Orange: header parse failure
+            } else if (decode_error == -5) {
+              diag_color = {0, 0, 120};    // Blue: invalid parameter
+            } else if (decode_error == -7) {
+              diag_color = {70, 70, 70};   // White: unsupported stream
+            } else if (decode_error == ESP_ERR_INVALID_RESPONSE) {
+              diag_color = {0, 120, 55};   // Teal: invalid decoder response
+            } else {
+              diag_color = {120, 0, 0};    // Red: generic decoder failure
+            }
+          } else if (i2s_fails > 0) {
+            diag_color = {0, 0, 120};   // Blue
+          } else if (!boot_speaker_released) {
+            if (app.speaker.phase() !=
+                ai_keyboard::SpeakerPlaybackPhase::Idle) {
+              diag_color = ((music_now / 250U) & 1U) == 0U
+                               ? easy_input::Rgb{90, 0, 120}
+                               : easy_input::Rgb{70, 70, 70};
+            } else if (app.speaker.busy()) {
+              diag_color = {120, 100, 0};  // Yellow: arbiter handoff
+            } else {
+              diag_color = {120, 45, 0};  // Orange: worker shutdown
+            }
+          } else if (!app.music_player.i2s_enabled()) {
+            if (i2s_error == ESP_ERR_NO_MEM) {
+              diag_color = {120, 0, 120};  // Magenta: I2S allocation
+            } else if (i2s_error == ESP_ERR_NOT_FOUND) {
+              diag_color = {0, 120, 120};  // Cyan: another I2S owner
+            } else if (i2s_error == 0) {
+              diag_color = {70, 70, 70};   // White: worker not at I2S yet
+            } else {
+              diag_color = {0, 0, 120};    // Blue: I2S config/enable
+            }
+          } else {
+            diag_color = {0, 120, 0};   // Green: I2S enabled, PCM RMS=0
+          }
+          for (std::size_t i = 0; i < ai_keyboard::kWs2812Count; ++i) {
+            diag_colors[i] = diag_color;
+          }
+          app.leds.show_audio_reactive(diag_colors);
+        }
+      } else {
+        // Healthy playback: normal audio-reactive LED
+        if (app.audio_reactive_led.update(
+                music_now,
+                rms,
+                app.music_mode.volume_percent())) {
+          std::array<easy_input::MusicRgb, easy_input::AudioReactiveLED::kLedCount>
+              music_colors;
+          app.audio_reactive_led.render(music_colors);
+          // Convert MusicRgb to Rgb for the LED strip
+          std::array<easy_input::Rgb, ai_keyboard::kWs2812Count> led_colors;
+          for (std::size_t i = 0; i < ai_keyboard::kWs2812Count; ++i) {
+            led_colors[i] = {music_colors[i].red,
+                             music_colors[i].green,
+                             music_colors[i].blue};
+          }
+          app.leds.show_audio_reactive(led_colors);
+        }
+      }
+    }
+#endif
 #if defined(EASY_INPUT_SPEAKER_ASSETS_PRODUCT)
     // Resource pass: grant the newly-published Store job or consume an already
     // published completion using the final input-queue state from this pass.
@@ -3769,6 +4175,32 @@ extern "C" void app_main(void) {
         encoder_hold_now,
         encoder_hold_now,
         app.inputs.low_active_pressed(ai_keyboard::kEncoderPressPin));
+    // Double-click window timeout: if the first release happened and no
+    // second press arrived within the window, produce a deferred click.
+    if (app.encoder_press_gesture.click_timeout_if_due(
+            encoder_hold_now, kEncoderDoubleClickWindowMs)) {
+#if defined(EASY_INPUT_MUSIC_PLAYER)
+      if (app.music_mode.active()) {
+        // In music mode, a deferred single-click toggles pause/resume
+        const auto old_state = app.music_mode.state();
+        app.music_mode.handle_encoder_click(encoder_hold_now);
+        const auto new_state = app.music_mode.state();
+        if (old_state != new_state) {
+          if (new_state == easy_input::MusicModeState::Paused) {
+            app.music_player.pause();
+            ESP_LOGI(kTag, "MUSIC paused (deferred click)");
+          } else if (new_state == easy_input::MusicModeState::Playing) {
+            app.music_player.resume();
+            ESP_LOGI(kTag, "MUSIC resumed (deferred click)");
+          }
+        }
+      } else {
+        dispatch_encoder_press_click(&app);
+      }
+#else
+      dispatch_encoder_press_click(&app);
+#endif
+    }
     const auto platform_selection_now = millis();
     handle_platform_selection_result(
         &app,
@@ -3776,7 +4208,25 @@ extern "C" void app_main(void) {
         platform_selection_now);
     sync_led_status(&app, millis());
     sync_audio_power_hold(&app);
-    app.leds.update(millis());
+    const std::uint32_t led_now = millis();
+#if defined(EASY_INPUT_MUSIC_PLAYER)
+    const bool music_entry_fail_holding =
+        static_cast<std::int32_t>(app.music_entry_fail_until_ms - led_now) > 0;
+    if (!app.music_mode.active() && music_entry_fail_holding) {
+      // Entry failed and the diagnostic LED is still within its hold window:
+      // keep showing the failure color so the user can read it. Suppress the
+      // normal LED update which would immediately clear the one-shot blink.
+      if (led_now - app.music_diag_last_ms >= 100) {
+        app.music_diag_last_ms = led_now;
+        app.leds.show_raw_color(app.music_entry_fail_color);
+      }
+    } else if (!app.music_mode.active())
+#else
+    if (true)
+#endif
+    {
+      app.leds.update(millis());
+    }
     if (app.cold_boot_feedback.state() ==
             ai_keyboard::ColdBootFeedbackState::VisualRunning &&
         !app.leds.cold_boot_sequence_active()) {

@@ -39,6 +39,7 @@ constexpr std::size_t kNormalDrainZeroFrames =
 constexpr std::size_t kFadeSamples = kSampleRate * 15 / 1000;
 constexpr std::uint32_t kWriteTimeoutMs = 60;
 constexpr std::uint32_t kPowerHandshakeTimeoutMs = 200;
+constexpr std::uint32_t kForcedCancelTimeoutMs = 500;
 constexpr std::uint32_t kInternalHeapCaps =
     MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
 #if defined(EASY_INPUT_SPEAKER_OPUS_DIAGNOSTIC)
@@ -610,6 +611,7 @@ ai_keyboard::SpeakerPlaybackEvents SpeakerOutput::poll(
       completed_reservation_generation_ = generation;
       clock_primed_ = false;
       power_ready_sent_ = false;
+      cancel_watchdog_active_ = false;
       ESP_LOGI(kTag,
                "diagnostic tone complete generation=%lu result=%s",
                static_cast<unsigned long>(generation),
@@ -645,6 +647,12 @@ ai_keyboard::SpeakerPlaybackEvents SpeakerOutput::poll(
 
   if (!playback_allowed && playback_.active()) {
     cancel_active();
+    const auto cancel_elapsed_ticks =
+        xTaskGetTickCount() - cancel_started_tick_;
+    if (cancel_watchdog_active_ &&
+        cancel_elapsed_ticks >= delay_ticks(kForcedCancelTimeoutMs)) {
+      force_cancel_active(&events);
+    }
   }
 
   if (shutdown_requested_.load(std::memory_order_acquire) &&
@@ -687,6 +695,8 @@ ai_keyboard::SpeakerPlaybackEvents SpeakerOutput::poll(
     requested_kind_.store(
         static_cast<std::uint8_t>(RequestKind::None),
         std::memory_order_release);
+    cancel_started_tick_ = 0;
+    cancel_watchdog_active_ = false;
     worker_quiesced_.store(false, std::memory_order_release);
     shutdown_requested_.store(false, std::memory_order_release);
     ESP_LOGI(
@@ -1823,6 +1833,13 @@ void SpeakerOutput::cancel_active() {
   if (generation == 0) {
     return;
   }
+  // The generation may already be Draining when a new higher-priority owner
+  // arrives. Arm the watchdog on the first observed cancellation request,
+  // independent of who initiated that phase transition.
+  if (!cancel_watchdog_active_) {
+    cancel_started_tick_ = xTaskGetTickCount();
+    cancel_watchdog_active_ = true;
+  }
   if (playback_.phase() != ai_keyboard::SpeakerPlaybackPhase::Draining) {
     playback_.cancel(generation);
   }
@@ -1835,6 +1852,70 @@ void SpeakerOutput::cancel_active() {
   if (worker_task_ != nullptr) {
     xTaskNotifyGive(worker_task_);
   }
+}
+
+bool SpeakerOutput::force_cancel_active(
+    ai_keyboard::SpeakerPlaybackEvents* events) {
+  if (events == nullptr || worker_task_ == nullptr) {
+    return false;
+  }
+  const auto generation = playback_.active_generation();
+  if (generation == 0 ||
+      playback_.phase() != ai_keyboard::SpeakerPlaybackPhase::Draining) {
+    return false;
+  }
+
+  // Every normal worker wait is bounded. Reaching this point means the
+  // generation failed to publish its terminal edge after repeated owner
+  // passes. Suspend the exact worker before touching its decoder or I2S1;
+  // the existing shutdown path remains the sole task/channel deleter.
+  if (eTaskGetState(worker_task_) != eSuspended) {
+    vTaskSuspend(worker_task_);
+  }
+  if (eTaskGetState(worker_task_) != eSuspended) {
+    return false;
+  }
+#if defined(EASY_INPUT_SPEAKER_ASSETS_PRODUCT)
+  asset_decoder_.close();
+#endif
+  if (tx_channel_ != nullptr) {
+    const auto disable_result = i2s_channel_disable(tx_channel_);
+    if (disable_result != ESP_OK &&
+        disable_result != ESP_ERR_INVALID_STATE) {
+      record_cleanup_failure(
+          generation, static_cast<std::int32_t>(disable_result));
+      return false;
+    }
+  }
+
+  requested_generation_.store(0U, std::memory_order_release);
+  requested_kind_.store(
+      static_cast<std::uint8_t>(RequestKind::None),
+      std::memory_order_release);
+  clock_primed_ = false;
+  power_ready_sent_ = false;
+  completed_reservation_generation_ = generation;
+  worker_quiesced_.store(true, std::memory_order_release);
+  record_probe_terminal(ai_keyboard::SpeakerProbeStage::Cancel,
+                        ai_keyboard::SpeakerProbeResult::Cancelled,
+                        ai_keyboard::SpeakerProbeError::Cancelled,
+                        0,
+                        generation);
+  const auto forced_events = playback_.consume_worker_events(
+      0U,
+      generation,
+      ai_keyboard::SpeakerPlaybackResult::Cancelled);
+  if (!forced_events.terminal()) {
+    return false;
+  }
+  events->terminal_generation = forced_events.terminal_generation;
+  events->terminal_result = forced_events.terminal_result;
+  cancel_started_tick_ = 0;
+  cancel_watchdog_active_ = false;
+  ESP_LOGW(kTag,
+           "speaker worker force-quiesced after cancellation timeout generation=%lu",
+           static_cast<unsigned long>(generation));
+  return true;
 }
 
 void SpeakerOutput::record_probe_state(
@@ -1907,6 +1988,8 @@ void SpeakerOutput::record_cleanup_failure(std::uint32_t generation,
 }
 
 void SpeakerOutput::reset_probe_run(std::uint32_t generation) {
+  cancel_started_tick_ = 0;
+  cancel_watchdog_active_ = false;
 #if defined(EASY_INPUT_SPEAKER_OPUS_DIAGNOSTIC) || \
     defined(EASY_INPUT_SPEAKER_IMA_ADPCM_DIAGNOSTIC)
   request_time_us_.store(0, std::memory_order_relaxed);

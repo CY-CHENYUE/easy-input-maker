@@ -45,6 +45,14 @@ if(easy_input_speaker_assets_product_enabled)
 endif()
 
 idf_build_get_property(
+  easy_input_music_player_enabled
+  EASY_INPUT_MUSIC_PLAYER_ENABLED
+)
+if(easy_input_music_player_enabled)
+  list(APPEND easy_input_main_requires music_player)
+endif()
+
+idf_build_get_property(
   easy_input_speaker_opus_diagnostic_enabled
   EASY_INPUT_SPEAKER_OPUS_DIAGNOSTIC_ENABLED
 )
@@ -117,5 +125,12 @@ if(easy_input_speaker_assets_product_enabled)
   target_compile_definitions(
     ${COMPONENT_LIB}
     PRIVATE EASY_INPUT_SPEAKER_ASSETS_PRODUCT=1
+  )
+endif()
+
+if(easy_input_music_player_enabled)
+  target_compile_definitions(
+    ${COMPONENT_LIB}
+    PRIVATE EASY_INPUT_MUSIC_PLAYER=1
   )
 endif()

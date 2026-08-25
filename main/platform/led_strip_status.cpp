@@ -372,6 +372,20 @@ void StatusLedStrip::show_input_event(ai_keyboard::InputId input,
   show_feedback(feedback, now_ms);
 }
 
+void StatusLedStrip::show_audio_reactive(
+    const std::array<Rgb, ai_keyboard::kWs2812Count>& colors) {
+  cold_boot_sequence_.cancel();
+  deferred_feedback_.clear();
+  active_feedback_ = {};
+  effect_until_ms_ = 0;
+  last_frame_ms_ = 0;
+  leds_ = colors;
+  if (ready()) {
+    flush();
+  }
+  idle_rendered_ = false;
+}
+
 void StatusLedStrip::show_feedback(const ai_keyboard::InputActivityFeedback& feedback,
                                    std::uint32_t now_ms,
                                    bool replay_full_duration_after_boot) {

@@ -1,3 +1,14 @@
+---
+AIGC:
+  ContentProducer: '001191110102MAD55U9H0F10002'
+  ContentPropagator: '001191110102MAD55U9H0F10002'
+  Label: '1'
+  ProduceID: '593ba17e-7cdb-4e4f-9cc9-37406a407c98'
+  PropagateID: '593ba17e-7cdb-4e4f-9cc9-37406a407c98'
+  ReservedCode1: '85dc3da4-55b9-450a-82c8-7c1a652d32cf'
+  ReservedCode2: '85dc3da4-55b9-450a-82c8-7c1a652d32cf'
+---
+
 # EasyInput Maker
 
 ![EasyInput Maker：8 个按键与编码器连接 ESP32-S3、USB/BLE、灯光和音频能力的社区固件](assets/readme/hero.svg)
@@ -13,7 +24,7 @@ EasyInput Maker 是面向 **EasyInput V2.0 / ESP32-S3** 的 WaytoAGI 社区固�
 ## 先看当前证据
 
 - **公开源码与依赖｜完整功能基线**：锁定依赖和 WaytoAGI 出厂提示音均已纳入；这不是另做的一套精简教学固件。
-- **宿主测试｜60 / 60 通过**：纯逻辑、协议、配置、输入、状态与资源合同通过当前测试。
+- **宿主测试｜63 / 63 通过**：纯逻辑、协议、配置、输入、音乐模式、Ogg packet、状态与资源合同通过当前测试。
 - **ESP-IDF 构建｜5.5.5 / ESP32-S3 默认构建通过**：当前源码和锁定依赖可以生成固件镜像。
 - **EasyInput V2.0 实板联合测试｜通过**：当前公开候选已完成主功能实板测试并观察正常。
 
@@ -73,7 +84,7 @@ AI 写代码不等于结果已经正确。你仍需要查看改动、确认测�
 - **反馈**：5 颗 WS2812、独立状态灯、输入、连接与 Agent 状态效果；
 - **连接**：USB HID、BLE HID、本地配置与状态通道；为兼容既有设备与 companion，USB/BLE 设备身份保持 `EasyInput AI`；
 - **Host Action v1**：由兼容的 EasyInput App 建立本机应用映射，固件只保存和发送动作 UUID；课程起点分支故意不含该实现；
-- **音频**：板载麦克风采集、Wi-Fi UDP 上行、扬声器播放、声音资源同步、A/B 存储与 WaytoAGI 出厂提示音；
+- **音频**：板载麦克风采集、Wi-Fi UDP 上行、扬声器播放、声音资源同步、A/B 存储、WaytoAGI 出厂提示音，以及双击旋钮进入的三曲本地音乐模式；
 - **电源**：电池采样、供电状态、睡眠与唤醒策略；
 - **AI 共创**：公开硬件边界、代码入口、验证命令和第一个灯光练习。
 
@@ -110,6 +121,7 @@ AI 写代码不等于结果已经正确。你仍需要查看改动、确认测�
 - [AI / Vibe Coding 教学路径](docs/teaching/ai-vibe-coding.md)
 - [EasyInput V2.0 硬件安全边界](docs/hardware/easyinput-v2-safety.md)
 - [音频控制协议 v1 与安全边界](docs/security/audio-control-v1.md)
+- [音乐模式实板排障与避坑](docs/troubleshooting/music-player-bring-up.md)
 - [中文共创与提交教程](docs/contributing/how-to-contribute.md)
 - [首个公开版本范围](docs/release/publication-scope.md)
 - [功能等价清单](docs/release/functional-parity.md)

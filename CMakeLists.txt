@@ -96,6 +96,22 @@ message(STATUS
   "EasyInput speaker asset sync + boot playback: "
   "${EASY_INPUT_SPEAKER_ASSETS_PRODUCT}")
 
+# Music playback feature. Embeds 3 Ogg Opus songs in the factory image and
+# provides continuous playback with volume control, pause/resume, and
+# audio-reactive LED effects. Default ON for production builds.
+set(
+  EASY_INPUT_MUSIC_PLAYER
+  ON
+  CACHE BOOL
+  "Enable music playback feature (Opus decoder, songs, audio-reactive LED)"
+)
+if(EASY_INPUT_MUSIC_PLAYER)
+  list(APPEND EXTRA_COMPONENT_DIRS
+    "${CMAKE_SOURCE_DIR}/features/music_player")
+endif()
+message(STATUS
+  "EasyInput music player: ${EASY_INPUT_MUSIC_PLAYER}")
+
 # The production PCB is ESP32-S3 only. Reject a stale caller/cache target before
 # ESP-IDF loads any target-specific Kconfig, then keep the cache explicit so a
 # release command never relies on idf.py guessing from a developer-local
@@ -171,6 +187,10 @@ idf_build_set_property(
 idf_build_set_property(
   EASY_INPUT_SPEAKER_ASSETS_PRODUCT_ENABLED
   "${EASY_INPUT_SPEAKER_ASSETS_PRODUCT}"
+)
+idf_build_set_property(
+  EASY_INPUT_MUSIC_PLAYER_ENABLED
+  "${EASY_INPUT_MUSIC_PLAYER}"
 )
 if(EASY_INPUT_SPEAKER_OPUS_DIAGNOSTIC)
   # The active component graph differs only for this diagnostic image. Keep
@@ -285,18 +305,22 @@ endif()
 
 # V2 is an ESP32-S3R8 design. Keep non-DMA bulk buffers in the chip's 8 MB
 # Octal PSRAM and preserve internal SRAM for I2S DMA, Wi-Fi/LwIP, NimBLE and
-# task stacks. CAPS_ALLOC is deliberate: ordinary malloc/new must not silently
-# migrate protocol state, task objects or secrets into external RAM.
+# latency-critical task stacks. The music decoder explicitly opts its large
+# worker stack into PSRAM. CAPS_ALLOC is deliberate: ordinary malloc/new must
+# not silently migrate protocol state, task objects or secrets into external
+# RAM.
 if(NOT CONFIG_SPIRAM OR
    NOT CONFIG_SPIRAM_MODE_OCT OR
    NOT CONFIG_SPIRAM_SPEED_80M OR
    NOT CONFIG_SPIRAM_USE_CAPS_ALLOC OR
+   NOT CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM OR
    CONFIG_SPIRAM_IGNORE_NOTFOUND)
   message(FATAL_ERROR
     "EasyInput V2 PSRAM memory-domain profile drifted "
     "(spiram=${CONFIG_SPIRAM}, octal=${CONFIG_SPIRAM_MODE_OCT}, "
     "speed80=${CONFIG_SPIRAM_SPEED_80M}, "
     "caps_alloc=${CONFIG_SPIRAM_USE_CAPS_ALLOC}, "
+    "external_task_stack=${CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM}, "
     "ignore_notfound=${CONFIG_SPIRAM_IGNORE_NOTFOUND}). "
     "Use the mandatory ESP32-S3R8 Octal/80MHz/CAPS_ALLOC profile from "
     "sdkconfig.defaults.")

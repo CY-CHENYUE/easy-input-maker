@@ -317,3 +317,48 @@ add_keyboard_host_test(speaker_service_startup_tests)
 add_keyboard_host_test(status_hid_protocol_tests)
 add_keyboard_host_test(transport_routing_tests)
 add_keyboard_host_test(usb_hid_endpoint_arbiter_tests)
+
+# Music player host tests (pure logic, no ESP-IDF dependency)
+add_executable(
+  music_mode_controller_tests
+  music_mode_controller_tests.cpp
+  ../features/music_player/src/music_mode_controller.cpp
+)
+target_include_directories(
+  music_mode_controller_tests
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../features/music_player/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../components/keyboard/include
+)
+enable_keyboard_host_test_assertions(music_mode_controller_tests)
+add_test(NAME music_mode_controller_tests COMMAND music_mode_controller_tests)
+
+add_executable(
+  audio_reactive_led_tests
+  audio_reactive_led_tests.cpp
+  ../features/music_player/src/audio_reactive_led.cpp
+)
+target_include_directories(
+  audio_reactive_led_tests
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../features/music_player/include
+)
+enable_keyboard_host_test_assertions(audio_reactive_led_tests)
+add_test(NAME audio_reactive_led_tests COMMAND audio_reactive_led_tests)
+
+add_executable(
+  ogg_packet_reader_tests
+  ogg_packet_reader_tests.cpp
+  ../features/music_player/src/ogg_packet_reader.cpp
+)
+target_include_directories(
+  ogg_packet_reader_tests
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../features/music_player/include
+)
+target_compile_definitions(
+  ogg_packet_reader_tests
+  PRIVATE EASY_INPUT_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/.."
+)
+enable_keyboard_host_test_assertions(ogg_packet_reader_tests)
+add_test(NAME ogg_packet_reader_tests COMMAND ogg_packet_reader_tests)

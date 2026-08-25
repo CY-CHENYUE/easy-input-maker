@@ -1,0 +1,21 @@
+idf_component_register(
+  SRCS
+    "src/music_mode_controller.cpp"
+    "src/audio_reactive_led.cpp"
+    "src/ogg_packet_reader.cpp"
+    "src/opus_song_decoder.cpp"
+    "src/music_player.cpp"
+  INCLUDE_DIRS
+    "include"
+  REQUIRES
+    keyboard
+    esp_driver_i2s
+  PRIV_REQUIRES
+    esp_timer
+    heap
+    esp_driver_gpio
+  EMBED_FILES
+    "music_songs/song1.ogg"
+    "music_songs/song2.ogg"
+    "music_songs/song3.ogg"
+)

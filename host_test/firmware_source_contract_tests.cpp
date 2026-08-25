@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cassert>
 #include <cctype>
 #include <cstddef>
@@ -119,11 +120,20 @@ static_assert(std::is_same_v<
               SpeakerAssetsRuntimeCore::StepOutcome>);
 
 std::string read_source(const std::string& relative_path) {
-  std::ifstream input(std::string(EASY_INPUT_REPO_ROOT) + "/" + relative_path);
+  std::ifstream input(std::string(EASY_INPUT_REPO_ROOT) + "/" + relative_path,
+                      std::ios::binary);
   assert(input.good());
   std::ostringstream contents;
   contents << input.rdbuf();
-  return contents.str();
+  std::string raw = contents.str();
+  std::string out;
+  out.reserve(raw.size());
+  for (size_t i = 0; i < raw.size(); ++i) {
+    if (raw[i] == '\r' && i + 1 < raw.size() && raw[i + 1] == '\n')
+      continue;
+    out.push_back(raw[i]);
+  }
+  return out;
 }
 
 std::string section(const std::string& source,
@@ -134,6 +144,32 @@ std::string section(const std::string& source,
   const auto end = source.find(end_marker, begin + begin_marker.size());
   assert(end != std::string::npos);
   return source.substr(begin, end - begin);
+}
+
+// Strip #if defined(EASY_INPUT_MUSIC_PLAYER) ... #endif blocks so that
+// contract assertions about the production handle_input_event do not
+// fire on the optional music-player feature code.
+std::string without_music_player_blocks(const std::string& source) {
+  constexpr std::string_view kIfTag = "#if defined(EASY_INPUT_MUSIC_PLAYER)";
+  constexpr std::string_view kEndifTag = "#endif";
+  std::string out;
+  out.reserve(source.size());
+  std::size_t pos = 0;
+  while (pos < source.size()) {
+    const auto if_pos = source.find(kIfTag, pos);
+    if (if_pos == std::string::npos) {
+      out.append(source, pos, std::string::npos);
+      break;
+    }
+    out.append(source, pos, if_pos - pos);
+    // Find the matching #endif (no nested #if inside the music block).
+    const auto endif_pos = source.find(kEndifTag, if_pos + kIfTag.size());
+    assert(endif_pos != std::string::npos);
+    pos = endif_pos + kEndifTag.size();
+    // Skip the newline after #endif to keep clean separation.
+    if (pos < source.size() && source[pos] == '\n') ++pos;
+  }
+  return out;
 }
 
 std::size_t count_occurrences(const std::string& source,
@@ -958,6 +994,8 @@ void release_build_rejects_internal_ram_profile_drift() {
          std::string::npos);
   assert(cmake.find("CONFIG_SPIRAM_USE_CAPS_ALLOC") !=
          std::string::npos);
+  assert(cmake.find("CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM") !=
+         std::string::npos);
   assert(cmake.find("EasyInput V2 PSRAM memory-domain profile drifted") !=
          std::string::npos);
   assert(cmake.find("Do not reuse an ignored/stale sdkconfig") !=
@@ -993,6 +1031,8 @@ void release_build_rejects_internal_ram_profile_drift() {
   assert(defaults.find("CONFIG_SPIRAM_SPEED_80M=y") !=
          std::string::npos);
   assert(defaults.find("CONFIG_SPIRAM_USE_CAPS_ALLOC=y") !=
+         std::string::npos);
+  assert(defaults.find("CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y") !=
          std::string::npos);
   assert(defaults.find("CONFIG_SPIRAM_IGNORE_NOTFOUND=n") !=
          std::string::npos);
@@ -1201,7 +1241,12 @@ void speaker_probe_is_default_off_and_outside_input_hot_path() {
   assert(speaker_boot.find("skipped on battery power") ==
          std::string::npos);
   assert(input_handler.find("speaker") == std::string::npos);
-  assert(input_handler.find("play") == std::string::npos);
+  // The music-player feature is an optional, conditionally compiled
+  // subsystem. Its handle_input_event interception lives behind
+  // #if defined(EASY_INPUT_MUSIC_PLAYER); strip those blocks before
+  // checking that the production path never touches playback.
+  const auto input_without_music = without_music_player_blocks(input_handler);
+  assert(input_without_music.find("play") == std::string::npos);
 }
 
 void speaker_opus_probe_is_conditional_fixed_and_reusable() {
@@ -1488,7 +1533,8 @@ void speaker_ima_probe_is_conditional_allocation_free_and_isolated() {
   assert(app_main.find(
              "\"0.4.40-idf-v2-spk-ima-probe\"") != std::string::npos);
   assert(input_handler.find("ima") == std::string::npos);
-  assert(input_handler.find("speaker") == std::string::npos);
+  const auto input_without_music_ima = without_music_player_blocks(input_handler);
+  assert(input_without_music_ima.find("speaker") == std::string::npos);
 }
 
 void speaker_asset_storage_reserves_exact_banks_and_has_production_gate() {
@@ -1609,8 +1655,9 @@ void speaker_asset_storage_reserves_exact_banks_and_has_production_gate() {
              "app->speaker_assets.begin_local(\n"
              "              &app->usb, app->platform_task)") !=
          std::string::npos);
-  assert(input_handler.find("sound_asset") == std::string::npos);
-  assert(input_handler.find("sound_bank") == std::string::npos);
+  const auto input_without_music_assets = without_music_player_blocks(input_handler);
+  assert(input_without_music_assets.find("sound_asset") == std::string::npos);
+  assert(input_without_music_assets.find("sound_bank") == std::string::npos);
   assert(nvs_store.find("sound_asset") == std::string::npos);
   assert(nvs_store.find("sound_bank") == std::string::npos);
   assert(config_state.find("sound_asset") == std::string::npos);
@@ -2230,7 +2277,8 @@ void speaker_asset_boot_read_uses_the_protocol_store_runner() {
   const auto request_factory =
       lifecycle.find("app->speaker.request_embedded_asset(");
   const auto request_shutdown =
-      lifecycle.find("app->speaker.request_shutdown()");
+      lifecycle.find("app->speaker.request_shutdown()",
+                     std::max(request_asset, request_factory));
   const auto release_lease =
       lifecycle.find("queue_playback_lease_release(");
   const auto wait_idle =
@@ -2574,6 +2622,11 @@ void speaker_shutdown_cleanup_has_a_bounded_owner_retry() {
          std::string::npos);
   assert(planner.find("SpeakerStartupPhase::ReleaseLease") !=
          std::string::npos);
+  assert(planner.find(
+             "const bool music_preemption_settle = "
+             "app->music_mode.active();") != std::string::npos);
+  assert(planner.find("music_preemption_settle) &&") !=
+         std::string::npos);
   assert(planner.find("!app->speaker.shutdown_complete()") !=
          std::string::npos);
   assert(planner.find("now_ms + kSpeakerShutdownSettleRetryMs") !=
@@ -2594,6 +2647,37 @@ void speaker_shutdown_cleanup_has_a_bounded_owner_retry() {
   assert(quiesced_before_suspend != std::string::npos);
   assert(disable_retry != std::string::npos);
   assert(delete_retry != std::string::npos);
+  assert(speaker_output.find(
+             "constexpr std::uint32_t kForcedCancelTimeoutMs = 500;") !=
+         std::string::npos);
+  const auto forced_cancel = section(
+      speaker_output,
+      "bool SpeakerOutput::force_cancel_active(",
+      "void SpeakerOutput::record_probe_state(");
+  const auto cancel_active = section(
+      speaker_output,
+      "void SpeakerOutput::cancel_active()",
+      "bool SpeakerOutput::force_cancel_active(");
+  const auto watchdog_arm = cancel_active.find(
+      "if (!cancel_watchdog_active_)");
+  const auto draining_guard = cancel_active.find(
+      "SpeakerPlaybackPhase::Draining");
+  assert(watchdog_arm != std::string::npos);
+  assert(draining_guard != std::string::npos);
+  assert(watchdog_arm < draining_guard);
+  const auto force_suspend = forced_cancel.find("vTaskSuspend(worker_task_)");
+  const auto force_decoder_close = forced_cancel.find("asset_decoder_.close()");
+  const auto force_i2s_disable = forced_cancel.find(
+      "i2s_channel_disable(tx_channel_)");
+  const auto force_terminal = forced_cancel.find(
+      "playback_.consume_worker_events(");
+  assert(force_suspend != std::string::npos);
+  assert(force_decoder_close != std::string::npos);
+  assert(force_i2s_disable != std::string::npos);
+  assert(force_terminal != std::string::npos);
+  assert(force_suspend < force_decoder_close);
+  assert(force_decoder_close < force_i2s_disable);
+  assert(force_i2s_disable < force_terminal);
 }
 
 void speaker_assets_mailbox_and_core_publish_durable_owner_work() {
@@ -3610,6 +3694,119 @@ void config_status_publication_uses_shared_bounded_ble_encoders() {
   assert(final_wire.find("std::snprintf") == std::string::npos);
 }
 
+void music_decoder_uses_direct_opus_packets_and_backs_off_on_failure() {
+  const auto decoder =
+      read_source("features/music_player/src/opus_song_decoder.cpp");
+  const auto player =
+      read_source("features/music_player/src/music_player.cpp");
+  const auto app = read_source("main/app_main.cpp");
+
+  assert(decoder.find("esp_opus_dec_open(&config") != std::string::npos);
+  assert(decoder.find("esp_opus_dec_decode(decoder_") != std::string::npos);
+  assert(decoder.find("esp_audio_simple_dec_") == std::string::npos);
+  assert(decoder.find("esp_opus_dec_register") == std::string::npos);
+  assert(decoder.find(
+             "constexpr std::size_t kMaximumOggPacketBytes = 4096U;") !=
+         std::string::npos);
+  assert(decoder.find(
+             "static_assert(kMaximumDecodedFrameBytes == 11520U);") !=
+         std::string::npos);
+  assert(player.find("vTaskDelay(pdMS_TO_TICKS(kDecodeFailureBackoffMs));") !=
+         std::string::npos);
+  assert(player.find(
+             "\"music_worker\",\n"
+             "      kWorkerStackBytes,") != std::string::npos);
+  assert(player.find("xTaskCreateWithCaps(") != std::string::npos);
+  assert(player.find("MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT") !=
+         std::string::npos);
+  assert(player.find("vTaskDeleteWithCaps(worker_task_)") !=
+         std::string::npos);
+  assert(player.find("worker_exited_.store(true, std::memory_order_release)") !=
+         std::string::npos);
+  assert(player.find("kWorkerStackBytes / sizeof(StackType_t)") ==
+         std::string::npos);
+  const auto packet_external = decoder.find(
+      "heap_caps_malloc(kMaximumOggPacketBytes, kExternalHeapCaps)");
+  const auto packet_internal = decoder.find(
+      "heap_caps_malloc(kMaximumOggPacketBytes, kInternalHeapCaps)");
+  const auto pcm_external = decoder.find(
+      "heap_caps_malloc(kInitialDecodedFrameBytes, kExternalHeapCaps)");
+  const auto pcm_internal = decoder.find(
+      "heap_caps_malloc(kInitialDecodedFrameBytes, kInternalHeapCaps)");
+  assert(packet_external != std::string::npos);
+  assert(packet_internal != std::string::npos);
+  assert(pcm_external != std::string::npos);
+  assert(pcm_internal != std::string::npos);
+  assert(packet_external < packet_internal);
+  assert(pcm_external < pcm_internal);
+  assert(player.find("all configured songs failed; worker stopped") !=
+         std::string::npos);
+  assert(player.find("last_decode_error_.store(decoder_.last_error_code()") !=
+         std::string::npos);
+  assert(player.find(
+             "const auto decode_error = decoder_.last_error_code() == 0") !=
+         std::string::npos);
+  assert(player.find("last_decode_error_.store(decode_error") !=
+         std::string::npos);
+  assert(app.find(
+             "const bool music_playback_inactive = "
+             "!app->music_mode.active();") != std::string::npos);
+  assert(app.find("music_playback_inactive &&") != std::string::npos);
+  assert(app.find("!app.music_player.i2s_enabled()") !=
+         std::string::npos);
+  const auto speaker_service = section(
+      app,
+      "void service_speaker(AppContext* app)",
+      "bool speaker_asset_resource_steps_allowed(");
+  const auto music_handoff = speaker_service.find(
+      "const bool music_handoff_complete =");
+  const auto startup_admission = speaker_service.find(
+      "const auto startup_decision =");
+  assert(music_handoff != std::string::npos);
+  assert(startup_admission != std::string::npos);
+  assert(music_handoff < startup_admission);
+  const auto deferred_start = speaker_service.find(
+      "app->speaker.shutdown_complete() && app->music_start_pending");
+  const auto player_begin = speaker_service.find(
+      "app->music_player.begin()", deferred_start);
+  assert(deferred_start != std::string::npos);
+  assert(player_begin != std::string::npos);
+  assert(music_handoff < deferred_start);
+  assert(speaker_service.find(
+             "!app->speaker.busy() &&\n"
+             "               !app->speaker.shutdown_complete() &&") !=
+         std::string::npos);
+  assert(app.find("music preemption speaker shutdown deferred") !=
+         std::string::npos);
+  assert(app.find("ai_keyboard::SpeakerPlaybackPhase::Idle") !=
+         std::string::npos);
+  assert(app.find("// Yellow: arbiter handoff") != std::string::npos);
+  assert(app.find("// Orange: worker shutdown") != std::string::npos);
+  assert(app.find("// Cyan: another I2S owner") != std::string::npos);
+  assert(app.find(
+             "now_ms + easy_input::AudioReactiveLED::kFrameIntervalMs") !=
+         std::string::npos);
+  assert(app.find("\"music_led\"") != std::string::npos);
+  assert(player.find("last_i2s_error_.store(err") != std::string::npos);
+  assert(player.find("pcm_started_.store(false, std::memory_order_release)") !=
+         std::string::npos);
+  assert(player.find("pcm_started_.store(true, std::memory_order_release)") !=
+         std::string::npos);
+  assert(app.find(
+             "const bool awaiting_first_pcm = "
+             "!app.music_player.pcm_started();") != std::string::npos);
+  assert(app.find(
+             "dec_fails > 0 || i2s_fails > 0 || awaiting_first_pcm") !=
+         std::string::npos);
+  const auto music_input = section(
+      app,
+      "// === Music mode event interception ===",
+      "// Encoder press");
+  assert(music_input.find(
+             "event.input == ai_keyboard::InputId::EncoderRight ? -1 : 1") !=
+         std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -3647,5 +3844,6 @@ int main() {
   runtime_logs_do_not_emit_user_or_device_identifiers();
   host_action_uses_shared_encoding_and_existing_single_channel_route();
   config_status_publication_uses_shared_bounded_ble_encoders();
+  music_decoder_uses_direct_opus_packets_and_backs_off_on_failure();
   return 0;
 }

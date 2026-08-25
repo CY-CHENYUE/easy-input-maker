@@ -44,14 +44,17 @@ class StatusLedStrip {
   void show_raw_color(Rgb color);
   void show_pixel(std::size_t index, Rgb color);
   void set_agent_status(const ai_keyboard::AgentStatusCommand& command,
-                        std::uint32_t now_ms);
-  void show_scroll_event(std::int8_t vertical,
-                         std::int8_t horizontal,
                          std::uint32_t now_ms);
+  void show_scroll_event(std::int8_t vertical,
+                          std::int8_t horizontal,
+                          std::uint32_t now_ms);
   void show_status_event(StatusLedEvent event, std::uint32_t now_ms);
   void show_input_event(ai_keyboard::InputId input,
-                        ai_keyboard::InputPhase phase,
-                        std::uint32_t now_ms);
+                         ai_keyboard::InputPhase phase,
+                         std::uint32_t now_ms);
+  // Directly writes the given per-LED colors to the strip, bypassing the
+  // normal feedback/cold-boot pipeline. Used by music mode's AudioReactiveLED.
+  void show_audio_reactive(const std::array<Rgb, ai_keyboard::kWs2812Count>& colors);
   void update(std::uint32_t now_ms);
   bool next_update_deadline_ms(std::uint32_t now_ms,
                                std::uint32_t* deadline_ms) const;
