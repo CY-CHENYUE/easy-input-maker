@@ -128,6 +128,8 @@ class SpeakerOutput {
   void publish_completed(std::uint32_t generation, WorkerResult result);
   void wake_supervisor() const;
   void cancel_active();
+  bool force_cancel_active(
+      ai_keyboard::SpeakerPlaybackEvents* events);
   void record_probe_state(ai_keyboard::SpeakerProbeStage stage,
                           ai_keyboard::SpeakerProbeResult result,
                           ai_keyboard::SpeakerProbeError error,
@@ -164,6 +166,8 @@ class SpeakerOutput {
   bool power_ready_sent_ = false;
   std::uint32_t reserved_generation_ = 0;
   std::uint32_t completed_reservation_generation_ = 0;
+  TickType_t cancel_started_tick_ = 0;
+  bool cancel_watchdog_active_ = false;
 
   std::atomic<std::uint32_t> requested_generation_{0};
   std::atomic<std::uint8_t> requested_kind_{

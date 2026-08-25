@@ -10,6 +10,7 @@
 - `getting-started/flash-and-recovery.md` — EasyInput V2.0 烧录、下载模式和正常启动恢复
 - `contributing/how-to-contribute.md` — 提交想法、问题反馈、Fork、分支与 Pull Request 的中文新手流程
 - `hardware/easyinput-v2-safety.md` — 当前板引脚、GPIO8、BOOT 与证据边界
+- `troubleshooting/music-player-bring-up.md` — 音乐模式实板排障、I2S/PSRAM/worker 生命周期与旋钮方向避坑
 - `teaching/ai-vibe-coding.md` — 面向学员的 AI 修改回路与首个灯光练习
 - `security/audio-control-v1.md` — 当前音频控制 wire、兼容要求与可信网络边界
 - `release/publication-scope.md` — 首个公开版本的功能范围、内容边界与发布门槛

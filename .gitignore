@@ -10,6 +10,7 @@ Thumbs.db
 build/
 build-*/
 build-host/
+host_test/Testing/
 managed_components/
 sdkconfig
 sdkconfig.old
